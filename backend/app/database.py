@@ -1,10 +1,15 @@
 import logging
+import contextvars
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from backend.app.config import settings
 
 logger = logging.getLogger("backend")
+
+# Global request and correlation ID context variables for observability
+request_id_var = contextvars.ContextVar("request_id", default="N/A")
+correlation_id_var = contextvars.ContextVar("correlation_id", default="N/A")
 
 # Create database engine
 # pool_pre_ping=True checks connection status and reconnects if stale

@@ -1,10 +1,15 @@
 import logging
 import json
+import time
+import inspect
 from typing import List, Optional, Any, Literal
 import httpx
 
 from ai.providers.base_provider import BaseAIProvider
 from backend.app.config import settings
+from ai.pricing import calculate_cost
+from backend.app.database import SessionLocal, request_id_var, correlation_id_var
+from shared.models import LLMUsageLog
 
 logger = logging.getLogger("backend")
 
@@ -58,6 +63,7 @@ class OpenRouterAIProvider(BaseAIProvider):
 
         logger.debug(f"Calling OpenRouter chat/completions with model: {settings.GENERATION_MODEL}")
         
+        start_time = time.time()
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.post(
@@ -81,12 +87,67 @@ class OpenRouterAIProvider(BaseAIProvider):
                         response=response
                     )
                 
+                duration_ms = int((time.time() - start_time) * 1000)
                 res_data = response.json()
                 choices = res_data.get("choices", [])
                 if not choices:
                     raise ValueError("Empty response choices returned by OpenRouter API.")
                 
                 content = choices[0].get("message", {}).get("content", "")
+                
+                # --- OBSERVABILITY INTEGRATION ---
+                # 1. Fallback-safe usage tokens extraction
+                usage = res_data.get("usage") or {}
+                prompt_tokens = usage.get("prompt_tokens", 0)
+                completion_tokens = usage.get("completion_tokens", 0)
+                total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+                
+                # 2. Dynamic caller agent detection using Stack Frame Inspection
+                agent_name = "UnknownAgent"
+                for frame_info in inspect.stack():
+                    self_obj = frame_info.frame.f_locals.get("self")
+                    if self_obj:
+                        class_name = self_obj.__class__.__name__
+                        if class_name in [
+                            "IntentAgent", "RetrievalAgent", "RerankerAgent", "GenerationAgent", "ValidationAgent"
+                        ]:
+                            agent_name = class_name
+                            break
+                
+                # 3. Cost calculation
+                cost_usd = calculate_cost(settings.GENERATION_MODEL, prompt_tokens, completion_tokens)
+                
+                # 4. Structured Log matching required format
+                logger.info(
+                    f"[LLM_USAGE]\n"
+                    f"agent={agent_name}\n"
+                    f"model={settings.GENERATION_MODEL.split('/')[-1] if '/' in settings.GENERATION_MODEL else settings.GENERATION_MODEL}\n"
+                    f"prompt_tokens={prompt_tokens}\n"
+                    f"completion_tokens={completion_tokens}\n"
+                    f"cost_usd={cost_usd}\n"
+                    f"latency_ms={duration_ms}"
+                )
+                
+                # 5. Database persistence with completely independent transaction scope
+                try:
+                    with SessionLocal() as db_session:
+                        log_entry = LLMUsageLog(
+                            request_id=request_id_var.get(),
+                            correlation_id=correlation_id_var.get(),
+                            agent_name=agent_name,
+                            provider="OpenRouter",
+                            model=settings.GENERATION_MODEL,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=total_tokens,
+                            cost_usd=cost_usd,
+                            latency_ms=duration_ms
+                        )
+                        db_session.add(log_entry)
+                        db_session.commit()
+                except Exception as db_err:
+                    logger.error(f"Failed to save LLM usage log to database: {db_err}")
+                
                 return content.strip()
                 
             except httpx.TimeoutException as te:

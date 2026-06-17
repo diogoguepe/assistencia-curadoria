@@ -66,3 +66,19 @@ class QueryLog(Base):
     response_time_ms = Column(Integer, nullable=True)
     books_count = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class LLMUsageLog(Base):
+    __tablename__ = "llm_usage_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    request_id = Column(String(100), nullable=True, index=True)
+    correlation_id = Column(String(100), nullable=True, index=True)
+    agent_name = Column(String(100), nullable=False)
+    provider = Column(String(100), nullable=False)
+    model = Column(String(100), nullable=False)
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    cost_usd = Column(Numeric(12, 6), nullable=False, default=0.0)
+    latency_ms = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)

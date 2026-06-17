@@ -1,7 +1,7 @@
 import logging
 from sqlalchemy import text
 from backend.app.database import engine, Base
-from shared.models import Book, Feedback, QueryLog
+from shared.models import Book, Feedback, QueryLog, LLMUsageLog
 
 logger = logging.getLogger("backend")
 

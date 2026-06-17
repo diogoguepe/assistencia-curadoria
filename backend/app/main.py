@@ -7,13 +7,13 @@ from fastapi import FastAPI, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+from sqlalchemy import text, func
 
 from backend.app.config import settings
-from backend.app.database import get_db
+from backend.app.database import get_db, request_id_var, correlation_id_var
 from backend.app.db_init import init_database
 from shared.schemas import AskRequest, AnswerResponse, FeedbackRequest
-from shared.models import Feedback, QueryLog
+from shared.models import Feedback, QueryLog, LLMUsageLog
 from ai.agents.orchestrator import AgentOrchestrator
 
 # Configure structured logging format
@@ -72,6 +72,10 @@ async def context_and_telemetry_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
     correlation_id = request.headers.get("X-Correlation-ID", str(uuid.uuid4()))
     
+    # Set ContextVars
+    req_token = request_id_var.set(request_id)
+    corr_token = correlation_id_var.set(correlation_id)
+    
     # Store IDs in task local context (using logger extra dictionary)
     # This ensures log lines print the context
     context_extra = {"request_id": request_id, "correlation_id": correlation_id}
@@ -129,6 +133,9 @@ async def context_and_telemetry_middleware(request: Request, call_next):
             status_code=500,
             media_type="application/json"
         )
+    finally:
+        request_id_var.reset(req_token)
+        correlation_id_var.reset(corr_token)
 
 # Initialize database tables on startup
 @app.on_event("startup")
@@ -165,14 +172,54 @@ def health_check(db: Session = Depends(get_db)):
         )
 
 @app.get("/metrics")
-def get_metrics():
-    """Metrics endpoint returning system performance, latency, and agent-level statistics."""
+def get_metrics(db: Session = Depends(get_db)):
+    """Metrics endpoint returning system performance, latency, agent-level statistics, and LLM cost observability."""
     avg_latency = (
         METRICS["total_latency_ms"] / METRICS["total_requests"]
         if METRICS["total_requests"] > 0
         else 0.0
     )
     
+    # Fetch LLM observability stats from database
+    try:
+        from datetime import datetime
+        now = datetime.utcnow()
+        start_of_today = datetime(now.year, now.month, now.day)
+        start_of_month = datetime(now.year, now.month, 1)
+        
+        daily_cost = db.query(func.sum(LLMUsageLog.cost_usd)).filter(LLMUsageLog.created_at >= start_of_today).scalar() or 0.0
+        monthly_cost = db.query(func.sum(LLMUsageLog.cost_usd)).filter(LLMUsageLog.created_at >= start_of_month).scalar() or 0.0
+        
+        cost_by_model_query = db.query(
+            LLMUsageLog.model,
+            func.sum(LLMUsageLog.cost_usd)
+        ).group_by(LLMUsageLog.model).all()
+        cost_by_model = {
+            r[0].split("/")[-1] if "/" in r[0] else r[0]: round(float(r[1] or 0.0), 6)
+            for r in cost_by_model_query
+        }
+        
+        cost_by_agent_query = db.query(
+            LLMUsageLog.agent_name,
+            func.sum(LLMUsageLog.cost_usd)
+        ).group_by(LLMUsageLog.agent_name).all()
+        cost_by_agent = {
+            r[0]: round(float(r[1] or 0.0), 6)
+            for r in cost_by_agent_query
+        }
+        
+        avg_tokens = db.query(func.avg(LLMUsageLog.total_tokens)).scalar() or 0.0
+        avg_cost = db.query(func.avg(LLMUsageLog.cost_usd)).scalar() or 0.0
+        
+    except Exception as db_err:
+        logger.error(f"Failed to query database for /metrics extension: {db_err}")
+        daily_cost = 0.0
+        monthly_cost = 0.0
+        cost_by_model = {}
+        cost_by_agent = {}
+        avg_tokens = 0.0
+        avg_cost = 0.0
+
     return {
         "requests": {
             "total": METRICS["total_requests"],
@@ -188,8 +235,84 @@ def get_metrics():
             "averageLatencyMs": round(avg_latency, 2),
             "totalLatencyMs": round(METRICS["total_latency_ms"], 2)
         },
-        "agents": METRICS["agent_metrics"]
+        "agents": METRICS["agent_metrics"],
+        "llm_costs": {
+            "daily_cost_usd": round(float(daily_cost), 6),
+            "monthly_cost_usd": round(float(monthly_cost), 6),
+            "average_tokens_per_request": round(float(avg_tokens), 2),
+            "average_cost_per_request": round(float(avg_cost), 6),
+            "cost_by_model": cost_by_model,
+            "cost_by_agent": cost_by_agent
+        }
     }
+
+@app.get("/metrics/costs")
+def get_metrics_costs(db: Session = Depends(get_db)):
+    """Returns detailed LLM cost and consumption observability metrics."""
+    try:
+        # 1. Overall stats
+        stats = db.query(
+            func.count(LLMUsageLog.id).label("total_requests"),
+            func.sum(LLMUsageLog.cost_usd).label("total_cost"),
+        ).first()
+        
+        total_requests = stats.total_requests or 0
+        total_cost_usd = float(stats.total_cost) if stats.total_cost is not None else 0.0
+        average_cost_per_request = total_cost_usd / total_requests if total_requests > 0 else 0.0
+        
+        # 2. Metrics by model
+        model_stats = db.query(
+            LLMUsageLog.model,
+            func.count(LLMUsageLog.id).label("requests"),
+            func.sum(LLMUsageLog.prompt_tokens).label("prompt_tokens"),
+            func.sum(LLMUsageLog.completion_tokens).label("completion_tokens"),
+            func.sum(LLMUsageLog.total_tokens).label("total_tokens"),
+            func.sum(LLMUsageLog.cost_usd).label("total_cost_usd"),
+            func.avg(LLMUsageLog.latency_ms).label("avg_latency_ms")
+        ).group_by(LLMUsageLog.model).all()
+        
+        models_list = []
+        for r in model_stats:
+            models_list.append({
+                "model": r.model.split("/")[-1] if "/" in r.model else r.model,
+                "requests": r.requests,
+                "prompt_tokens": int(r.prompt_tokens or 0),
+                "completion_tokens": int(r.completion_tokens or 0),
+                "total_tokens": int(r.total_tokens or 0),
+                "total_cost_usd": round(float(r.total_cost_usd or 0.0), 6),
+                "avg_latency_ms": round(float(r.avg_latency_ms or 0.0), 2)
+            })
+            
+        # 3. Metrics by agent
+        agent_stats = db.query(
+            LLMUsageLog.agent_name,
+            func.count(LLMUsageLog.id).label("requests"),
+            func.sum(LLMUsageLog.cost_usd).label("total_cost_usd"),
+            func.avg(LLMUsageLog.latency_ms).label("avg_latency_ms")
+        ).group_by(LLMUsageLog.agent_name).all()
+        
+        agents_list = []
+        for r in agent_stats:
+            agents_list.append({
+                "agent": r.agent_name,
+                "requests": r.requests,
+                "total_cost_usd": round(float(r.total_cost_usd or 0.0), 6),
+                "avg_latency_ms": round(float(r.avg_latency_ms or 0.0), 2)
+            })
+            
+        return {
+            "total_cost_usd": round(total_cost_usd, 6),
+            "total_requests": total_requests,
+            "average_cost_per_request": round(average_cost_per_request, 6),
+            "models": models_list,
+            "agents": agents_list
+        }
+    except Exception as e:
+        logger.error(f"Error fetching cost metrics: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error fetching cost metrics: {str(e)}"
+        )
 
 @app.post("/api/ask", response_model=AnswerResponse)
 @app.post("/ask", response_model=AnswerResponse)
